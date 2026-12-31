@@ -8,7 +8,9 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
-#include <hidapi.h>
+#include <windows.h>
+#include <hidsdi.h>
+#include <setupapi.h>
 #include "OpenRGBPluginInterface.h"
 
 typedef unsigned int RGBColor;
@@ -20,14 +22,14 @@ typedef unsigned int RGBColor;
 class MchoseJet75Controller
 {
 public:
-    MchoseJet75Controller(hid_device* dev_handle, const char* path);
+    MchoseJet75Controller(HANDLE dev_handle, const std::string& path);
     ~MchoseJet75Controller();
 
     std::string GetLocation();
     void SetLEDs(const std::vector<RGBColor>& colors);
 
 private:
-    hid_device* dev;
+    HANDLE      dev;
     std::string location;
     std::mutex  lock;
 };
