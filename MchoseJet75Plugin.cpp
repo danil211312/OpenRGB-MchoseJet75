@@ -1,7 +1,8 @@
 #include "MchoseJet75Plugin.h"
 #include <cstring>
 #include <chrono>
-#include <functional>
+#include <algorithm>
+#include <cctype>
 
 #define MCHOSE_VID 0x41E4
 #define MCHOSE_JET75_PID 0x211A
@@ -169,12 +170,12 @@ private:
     MchoseJet75Controller* controller;
 };
 
-MchoseJet75Controller::MchoseJet75Controller(hid_device* dev_handle, const char* path)
+MchoseJet75Controller::MchoseJet75Controller(HANDLE dev_handle, const std::string& path)
     : dev(dev_handle), location(path) {}
 
 MchoseJet75Controller::~MchoseJet75Controller()
 {
-    if (dev) hid_close(dev);
+    if (dev != INVALID_HANDLE_VALUE) CloseHandle(dev);
 }
 
 std::string MchoseJet75Controller::GetLocation()
@@ -185,7 +186,7 @@ std::string MchoseJet75Controller::GetLocation()
 void MchoseJet75Controller::SetLEDs(const std::vector<RGBColor>& colors)
 {
     std::lock_guard<std::mutex> guard(lock);
-    if (!dev) return;
+    if (dev == INVALID_HANDLE_VALUE) return;
 
     unsigned char colorBuffer[392];
     std::memset(colorBuffer, 0, sizeof(colorBuffer));
@@ -226,7 +227,8 @@ void MchoseJet75Controller::SetLEDs(const std::vector<RGBColor>& colors)
         }
         packet[4] = checksum & 0xFF;
 
-        hid_write(dev, packet, 65);
+        DWORD written = 0;
+        WriteFile(dev, packet, 65, &written, nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 }
@@ -256,37 +258,48 @@ unsigned int MchoseJet75Plugin::GetPluginAPIVersion()
 void MchoseJet75Plugin::Load(ResourceManagerInterface* resource_manager_ptr)
 {
     rm = resource_manager_ptr;
-    hid_init();
 
-    struct hid_device_info* devs = hid_enumerate(MCHOSE_VID, MCHOSE_JET75_PID);
-    struct hid_device_info* cur  = devs;
+    GUID hidGuid;
+    HidD_GetHidGuid(&hidGuid);
 
-    while (cur)
+    HDEVINFO devInfoSet = SetupDiGetClassDevsA(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (devInfoSet == INVALID_HANDLE_VALUE) return;
+
+    SP_DEVICE_INTERFACE_DATA devInterfaceData;
+    devInterfaceData.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
+
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(devInfoSet, nullptr, &hidGuid, i, &devInterfaceData); i++)
     {
-        if (cur->interface_number == 1)
+        DWORD requiredSize = 0;
+        SetupDiGetDeviceInterfaceDetailA(devInfoSet, &devInterfaceData, nullptr, 0, &requiredSize, nullptr);
+        if (requiredSize == 0) continue;
+
+        std::vector<char> detailBuffer(requiredSize);
+        auto* detailData = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_A>(detailBuffer.data());
+        detailData->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+
+        if (SetupDiGetDeviceInterfaceDetailA(devInfoSet, &devInterfaceData, detailData, requiredSize, nullptr, nullptr))
         {
-            hid_device* handle = hid_open_path(cur->path);
-            if (handle)
+            std::string path = detailData->DevicePath;
+            std::string lowerPath = path;
+            std::transform(lowerPath.begin(), lowerPath.end(), lowerPath.begin(), ::tolower);
+
+            if (lowerPath.find("vid_41e4") != std::string::npos &&
+                lowerPath.find("pid_211a") != std::string::npos &&
+                lowerPath.find("mi_01") != std::string::npos)
             {
-                MchoseJet75Controller* ctrl = new MchoseJet75Controller(handle, cur->path);
-                RGBController_MchoseJet75* rgb_ctrl = new RGBController_MchoseJet75(ctrl);
-                rm->RegisterRGBController(rgb_ctrl);
-                break;
-            }
-        }
-        cur = cur->next;
-    }
+                HANDLE handle = CreateFileA(
+                    path.c_str(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    0,
+                    nullptr
+                );
 
-    if (devs) hid_free_enumeration(devs);
-}
-
-QWidget* MchoseJet75Plugin::GetWidget()
-{
-    QWidget* widget = new QWidget();
-    QVBoxLayout* layout = new QVBoxLayout(widget);
-    layout->addWidget(new QLabel("MCHOSE Jet 75 Plugin (API v3) loaded. Check Devices tab."));
-    return widget;
-}
-
-QMenu* MchoseJet75Plugin::GetTrayMenu() { return nullptr; }
-void MchoseJet75Plugin::Unload() {}
+                if (handle != INVALID_HANDLE_VALUE)
+                {
+                    PHIDP_PREPARSED_DATA preparsedData = nullptr;
+                    if (HidD_GetPreparsedData(handle, &preparsedData))
+                    {
